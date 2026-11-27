@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Flight Recorder secrets, local databases, and run outputs
+.env
+*.db
+runs/
+secret.key
