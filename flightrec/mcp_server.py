@@ -104,6 +104,7 @@ def main() -> None:
         Path(run_dir),
         run_id=run_id,
         seed_demo_data=seed,
+        enable_supervisor=True,
     )
     try:
         server = build_mcp_server(system, token)

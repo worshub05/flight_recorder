@@ -4,8 +4,11 @@ import base64
 import hashlib
 import hmac
 import json
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -68,16 +71,67 @@ def _b64url_decode(text: str) -> bytes:
 
 
 class TokenIssuer:
-    """Mints and verifies HMAC-SHA256 scoped capability tokens."""
+    """Mints and verifies HMAC-SHA256 tokens with optional SQLite containment state."""
 
-    def __init__(self, secret_key: bytes | str) -> None:
+    def __init__(
+        self,
+        secret_key: bytes | str,
+        *,
+        db_path: str | Path | None = None,
+    ) -> None:
         if isinstance(secret_key, str):
             secret_key = secret_key.encode("utf-8")
         if not secret_key:
             raise ValueError("secret_key must not be empty")
         self._key = secret_key
+        self._lock = threading.RLock()
         self._revoked: set[str] = set()
         self._read_only: set[str] = set()
+        self._held: set[str] = set()
+        self._db_path = str(db_path) if db_path is not None else None
+        self._conn: sqlite3.Connection | None = None
+
+        if self._db_path is not None:
+            if self._db_path != ":memory:":
+                Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                self._db_path,
+                timeout=30.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._init_db()
+
+    def _init_db(self) -> None:
+        if self._conn is None:
+            return
+        with self._lock:
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=FULL;")
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS agent_containment (
+                        agent_id TEXT PRIMARY KEY,
+                        mode TEXT NOT NULL,
+                        reason TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def mint(
         self,
@@ -98,24 +152,107 @@ class TokenIssuer:
         sig = self._sign(payload_b64)
         return f"{payload_b64}.{sig}"
 
-    def revoke(self, agent_id: str) -> None:
-        self._revoked.add(agent_id)
+    def set_containment_mode(
+        self, agent_id: str, mode: str | None, reason: str = ""
+    ) -> None:
+        """Persist containment mode ('read-only' | 'hold' | 'terminate' | None)."""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if mode is None:
+                        self._conn.execute(
+                            "DELETE FROM agent_containment WHERE agent_id = ?;",
+                            (agent_id,),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            INSERT INTO agent_containment (agent_id, mode, reason, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(agent_id) DO UPDATE SET
+                                mode = excluded.mode,
+                                reason = excluded.reason,
+                                updated_at = excluded.updated_at;
+                            """,
+                            (agent_id, mode, reason, time.time()),
+                        )
+                    self._conn.execute("COMMIT;")
+                except Exception:
+                    self._conn.execute("ROLLBACK;")
+                    raise
+                return
 
-    def set_read_only(self, agent_id: str, read_only: bool = True) -> None:
-        if read_only:
-            self._read_only.add(agent_id)
-        else:
+            self._revoked.discard(agent_id)
             self._read_only.discard(agent_id)
+            self._held.discard(agent_id)
+            if mode == "terminate":
+                self._revoked.add(agent_id)
+            elif mode == "read-only":
+                self._read_only.add(agent_id)
+            elif mode == "hold":
+                self._held.add(agent_id)
+
+    def get_containment_mode(self, agent_id: str) -> str | None:
+        with self._lock:
+            if self._conn is not None:
+                row = self._conn.execute(
+                    "SELECT mode FROM agent_containment WHERE agent_id = ?;",
+                    (agent_id,),
+                ).fetchone()
+                return None if row is None else str(row["mode"])
+            if agent_id in self._revoked:
+                return "terminate"
+            if agent_id in self._read_only:
+                return "read-only"
+            if agent_id in self._held:
+                return "hold"
+            return None
+
+    def list_containment_modes(self) -> dict[str, str]:
+        with self._lock:
+            if self._conn is not None:
+                rows = self._conn.execute(
+                    "SELECT agent_id, mode FROM agent_containment ORDER BY agent_id ASC;"
+                ).fetchall()
+                return {str(r["agent_id"]): str(r["mode"]) for r in rows}
+            modes: dict[str, str] = {}
+            for a in self._held:
+                modes[a] = "hold"
+            for a in self._read_only:
+                modes[a] = "read-only"
+            for a in self._revoked:
+                modes[a] = "terminate"
+            return modes
+
+    def revoke(self, agent_id: str, reason: str = "") -> None:
+        self.set_containment_mode(agent_id, "terminate", reason=reason)
+
+    def set_read_only(
+        self, agent_id: str, read_only: bool = True, reason: str = ""
+    ) -> None:
+        if read_only:
+            self.set_containment_mode(agent_id, "read-only", reason=reason)
+        elif self.get_containment_mode(agent_id) == "read-only":
+            self.set_containment_mode(agent_id, None)
+
+    def set_held(self, agent_id: str, held: bool = True, reason: str = "") -> None:
+        if held:
+            self.set_containment_mode(agent_id, "hold", reason=reason)
+        elif self.get_containment_mode(agent_id) == "hold":
+            self.set_containment_mode(agent_id, None)
 
     def resume(self, agent_id: str) -> None:
-        self._revoked.discard(agent_id)
-        self._read_only.discard(agent_id)
+        self.set_containment_mode(agent_id, None)
 
     def is_revoked(self, agent_id: str) -> bool:
-        return agent_id in self._revoked
+        return self.get_containment_mode(agent_id) == "terminate"
 
     def is_read_only(self, agent_id: str) -> bool:
-        return agent_id in self._read_only
+        return self.get_containment_mode(agent_id) == "read-only"
+
+    def is_held(self, agent_id: str) -> bool:
+        return self.get_containment_mode(agent_id) == "hold"
 
     def verify(
         self,
@@ -163,13 +300,14 @@ class TokenIssuer:
                 agent_id=agent_id,
             )
 
-        if agent_id in self._revoked:
+        mode = self.get_containment_mode(agent_id)
+        if mode == "terminate":
             raise TokenRevokedError(
                 f"Agent '{agent_id}' has been revoked",
                 agent_id=agent_id,
             )
 
-        if is_write and agent_id in self._read_only:
+        if is_write and mode == "read-only":
             raise TokenReadOnlyError(
                 f"Agent '{agent_id}' is restricted to read-only mode",
                 agent_id=agent_id,

@@ -36,6 +36,7 @@ class GuardDecision:
 
 
 GuardFn = Callable[[GuardRequest], GuardDecision | str | None]
+PostGuardFn = Callable[[GuardRequest, Any], GuardDecision | str | None]
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,7 @@ class Broker:
         self._db_path = resolved_db
         self._lock = threading.RLock()
         self._guards: list[GuardFn] = []
+        self._post_guards: list[PostGuardFn] = []
         self.locks = ResourceLockManager(lock_dir)
         self._conn = sqlite3.connect(
             self._db_path,
@@ -148,6 +150,10 @@ class Broker:
     def add_guard(self, guard: GuardFn) -> None:
         with self._lock:
             self._guards.append(guard)
+
+    def add_post_guard(self, guard: PostGuardFn) -> None:
+        with self._lock:
+            self._post_guards.append(guard)
 
     def call(
         self,
@@ -272,69 +278,84 @@ class Broker:
                 reason=reason,
             )
 
-        # Step 5: Supervisor guards (allow / deny / hold)
-        decision, reason = self._evaluate_guards(
-            GuardRequest(
-                agent_id=agent_id,
-                tool=tool,
-                kind=spec.kind,
-                resource=resource,
-                args=call_args,
-                parent_task=parent_task,
-                idempotency_key=idempotency_key,
-            )
+        # Check if an operator pre-approved a held call matching this idempotency key
+        pre_approved = (
+            self._consume_approved_hold(agent_id, idempotency_key)
+            if idempotency_key
+            else False
         )
-        if decision == "deny":
-            deny_reason = reason or "Denied by supervisor guard"
-            self.journal.record_attempt(
-                agent_id=agent_id,
-                parent_task=parent_task,
-                tool=tool,
-                resource=resource,
-                args=call_args,
-                idempotency_key=idempotency_key,
-                decision="refused",
-                reason=deny_reason,
-            )
-            return BrokerResult(
-                ok=False,
-                decision="refused",
-                agent_id=agent_id,
-                tool=tool,
-                resource=resource,
-                reason=deny_reason,
-            )
 
-        if decision == "hold":
-            hold_reason = reason or "Held by supervisor guard"
-            call_id = self._enqueue_hold(
-                agent_id=agent_id,
-                parent_task=parent_task,
-                tool=tool,
-                resource=resource,
-                args=call_args,
-                idempotency_key=idempotency_key,
-                reason=hold_reason,
-            )
-            self.journal.record_attempt(
-                agent_id=agent_id,
-                parent_task=parent_task,
-                tool=tool,
-                resource=resource,
-                args=call_args,
-                idempotency_key=idempotency_key,
-                decision="held",
-                reason=hold_reason,
-            )
-            return BrokerResult(
-                ok=False,
-                decision="held",
-                agent_id=agent_id,
-                tool=tool,
-                resource=resource,
-                reason=hold_reason,
-                call_id=call_id,
-            )
+        # Step 5: Shared hold containment + Supervisor guards (allow / deny / hold)
+        if not pre_approved:
+            if self.issuer.is_held(agent_id):
+                decision, reason = (
+                    "hold",
+                    f"Agent '{agent_id}' is contained in hold mode",
+                )
+            else:
+                decision, reason = self._evaluate_guards(
+                    GuardRequest(
+                        agent_id=agent_id,
+                        tool=tool,
+                        kind=spec.kind,
+                        resource=resource,
+                        args=call_args,
+                        parent_task=parent_task,
+                        idempotency_key=idempotency_key,
+                    )
+                )
+
+            if decision == "deny":
+                deny_reason = reason or "Denied by supervisor guard"
+                self.journal.record_attempt(
+                    agent_id=agent_id,
+                    parent_task=parent_task,
+                    tool=tool,
+                    resource=resource,
+                    args=call_args,
+                    idempotency_key=idempotency_key,
+                    decision="refused",
+                    reason=deny_reason,
+                )
+                return BrokerResult(
+                    ok=False,
+                    decision="refused",
+                    agent_id=agent_id,
+                    tool=tool,
+                    resource=resource,
+                    reason=deny_reason,
+                )
+
+            if decision == "hold":
+                hold_reason = reason or "Held by supervisor guard"
+                call_id = self._enqueue_hold(
+                    agent_id=agent_id,
+                    parent_task=parent_task,
+                    tool=tool,
+                    resource=resource,
+                    args=call_args,
+                    idempotency_key=idempotency_key,
+                    reason=hold_reason,
+                )
+                self.journal.record_attempt(
+                    agent_id=agent_id,
+                    parent_task=parent_task,
+                    tool=tool,
+                    resource=resource,
+                    args=call_args,
+                    idempotency_key=idempotency_key,
+                    decision="held",
+                    reason=hold_reason,
+                )
+                return BrokerResult(
+                    ok=False,
+                    decision="held",
+                    agent_id=agent_id,
+                    tool=tool,
+                    resource=resource,
+                    reason=hold_reason,
+                    call_id=call_id,
+                )
 
         # Steps 6 & 7: Snapshot (under per-resource lock), journal, and execute
         return self._snapshot_journal_execute(
@@ -403,7 +424,7 @@ class Broker:
                     snapshot_ref=snapshot_ref,
                 )
 
-            # Step 7c: Journal outcome and store idempotency result
+            # Step 7c: Journal outcome and evaluate post-call guards
             self.journal.record_outcome(
                 agent_id=agent_id,
                 parent_task=parent_task,
@@ -413,6 +434,18 @@ class Broker:
                 decision="allowed",
                 snapshot_ref=snapshot_ref,
                 outcome={"ok": True, "result": output},
+            )
+            self._evaluate_post_guards(
+                GuardRequest(
+                    agent_id=agent_id,
+                    tool=spec.name,
+                    kind=spec.kind,
+                    resource=resource,
+                    args=call_args,
+                    parent_task=parent_task,
+                    idempotency_key=idempotency_key,
+                ),
+                output,
             )
             result = BrokerResult(
                 ok=True,
@@ -441,6 +474,12 @@ class Broker:
             if decision in ("deny", "hold"):
                 return decision, reason
         return "allow", ""
+
+    def _evaluate_post_guards(self, request: GuardRequest, output: Any) -> None:
+        with self._lock:
+            guards = list(self._post_guards)
+        for guard in guards:
+            guard(request, output)
 
     def _lookup_idempotent(
         self, agent_id: str, idempotency_key: str
@@ -534,6 +573,69 @@ class Broker:
                 raise
         return call_id
 
+    def _consume_approved_hold(self, agent_id: str, idempotency_key: str) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT call_id FROM hold_queue
+                    WHERE agent_id = ? AND idempotency_key = ? AND status = 'approved'
+                    ORDER BY created_at ASC LIMIT 1;
+                    """,
+                    (agent_id, idempotency_key),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT;")
+                    return False
+                self._conn.execute(
+                    "UPDATE hold_queue SET status = 'released' WHERE call_id = ?;",
+                    (str(row["call_id"]),),
+                )
+                self._conn.execute("COMMIT;")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def approve(self, call_id: str) -> HeldCall:
+        """Mark a held call as approved in the DB so release() or an agent retry runs it."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM hold_queue WHERE call_id = ?;", (call_id,)
+                ).fetchone()
+                if row is None or str(row["status"]) != "held":
+                    raise KeyError(f"No active held call with id '{call_id}'")
+                self._conn.execute(
+                    "UPDATE hold_queue SET status = 'approved' WHERE call_id = ?;",
+                    (call_id,),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+        self.journal.record_control(
+            agent_id=str(row["agent_id"]),
+            action="hold_approved",
+            resource=str(row["resource"]),
+            details={"call_id": call_id},
+        )
+        return HeldCall(
+            call_id=str(row["call_id"]),
+            agent_id=str(row["agent_id"]),
+            parent_task=str(row["parent_task"]),
+            tool=str(row["tool"]),
+            resource=str(row["resource"]),
+            args=json.loads(row["args_json"]),
+            idempotency_key=str(row["idempotency_key"]),
+            reason=str(row["reason"]),
+            status="approved",
+            created_at=float(row["created_at"]),
+        )
+
     def list_held(self, agent_id: str | None = None) -> list[HeldCall]:
         with self._lock:
             if agent_id is None:
@@ -566,14 +668,14 @@ class Broker:
         ]
 
     def release(self, call_id: str) -> BrokerResult:
-        """Approve and execute a held call."""
+        """Approve and immediately execute a held call."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 row = self._conn.execute(
                     "SELECT * FROM hold_queue WHERE call_id = ?;", (call_id,)
                 ).fetchone()
-                if row is None or str(row["status"]) != "held":
+                if row is None or str(row["status"]) not in ("held", "approved"):
                     raise KeyError(f"No active held call with id '{call_id}'")
                 self._conn.execute(
                     "UPDATE hold_queue SET status = 'released' WHERE call_id = ?;",
@@ -620,7 +722,7 @@ class Broker:
                 row = self._conn.execute(
                     "SELECT * FROM hold_queue WHERE call_id = ?;", (call_id,)
                 ).fetchone()
-                if row is None or str(row["status"]) != "held":
+                if row is None or str(row["status"]) not in ("held", "approved"):
                     raise KeyError(f"No active held call with id '{call_id}'")
                 self._conn.execute(
                     "UPDATE hold_queue SET status = 'discarded' WHERE call_id = ?;",
