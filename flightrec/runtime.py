@@ -15,6 +15,7 @@ from flightrec.envelopes import (
     save_envelopes,
 )
 from flightrec.journal import Journal
+from flightrec.rollback import RollbackEngine
 from flightrec.state import StateStore
 from flightrec.supervisor import Supervisor
 from flightrec.tokens import TokenIssuer
@@ -32,6 +33,7 @@ class FlightRecorderSystem:
     registry: ToolRegistry
     broker: Broker
     attribution: AttributionEngine
+    rollback: RollbackEngine
     supervisor: Supervisor | None = None
 
     def mint_agent(
@@ -145,6 +147,12 @@ def create_flight_recorder(
         lock_dir=lock_dir,
     )
     attribution = AttributionEngine(journal=journal, state=state, registry=registry)
+    rollback = RollbackEngine(
+        journal=journal,
+        state=state,
+        registry=registry,
+        locks=broker.locks,
+    )
     supervisor = (
         Supervisor(broker=broker, envelopes=loaded_envelopes, auto_attach=True)
         if enable_supervisor
@@ -161,6 +169,7 @@ def create_flight_recorder(
         registry=registry,
         broker=broker,
         attribution=attribution,
+        rollback=rollback,
         supervisor=supervisor,
     )
 
