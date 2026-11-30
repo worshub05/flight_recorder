@@ -26,5 +26,20 @@ jobs:
           pip install -r requirements.txt
       - name: Lint with ruff
         run: ruff check .
-      - name: Run tests
-        run: pytest
+      - name: Run unit tests
+        run: pytest -k "not test_two_mcp_processes_writing_concurrently"
+
+  mcp-multiprocess:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run multi-process MCP check
+        run: pytest tests/test_mcp_multiprocess.py
