@@ -12,6 +12,7 @@ from typing import Any
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -700,7 +701,11 @@ def create_operator_asgi_app(
     """Build the unauthenticated Streamable HTTP ASGI application mounted at /mcp."""
     controller = OperatorController(run_dir=run_dir, run_id=run_id)
     mcp_server = build_operator_mcp_server(controller)
-    app = mcp_server.streamable_http_app()
+    app = mcp_server.streamable_http_app(
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        )
+    )
 
     async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse(controller.get_system_health())
