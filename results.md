@@ -30,7 +30,7 @@ Cross-process detection latency when an external Supervisor daemon tails the SQL
 | Metric | Value |
 | :--- | :--- |
 | Total Brokered Calls | 10,000 (16 concurrent agents) |
-| Sustained Throughput | 6,057.2 calls/sec (1.651s total) |
-| Broker + WAL Latency (p50 / p95 / p99) | 1.776 ms / 4.449 ms / 10.903 ms |
+| Sustained Throughput | 6,947.7 calls/sec (1.439s total) |
+| Broker + WAL Latency (p50 / p95 / p99) | 1.704 ms / 4.11 ms / 7.767 ms |
 | SQLite WAL Lock Retries (`BEGIN IMMEDIATE`) | 0 |
-| End-to-End SHA-256 + HMAC Anchor Verify | `chain_valid=True`, `anchor_verified=True` (seq 10000) in 28.1 ms |
+| End-to-End SHA-256 + HMAC Anchor Verify | `chain_valid=True`, `anchor_verified=True` (seq 10000) in 28.35 ms |
