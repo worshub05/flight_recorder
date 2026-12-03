@@ -443,3 +443,147 @@ class Journal:
             prev_hash=str(row["prev_hash"]),
             entry_hash=str(row["entry_hash"]),
         )
+
+
+import hashlib as _hashlib
+import hmac as _hmac
+import json as _json
+import os as _os
+import sqlite3 as _sqlite3
+import time as _time
+from pathlib import Path as _Path
+from typing import Any as _Any
+
+
+class ChainAnchorLog:
+    """Append-only HMAC-signed external checkpoints to detect SQLite tail truncation."""
+
+    def __init__(
+        self, db_path: str | _Path, hmac_key: bytes, anchor_interval: int = 100
+    ) -> None:
+        self.anchor_path = (
+            None
+            if str(db_path) == ":memory:"
+            else _Path(db_path).with_name("chain_anchors.jsonl")
+        )
+        self._hmac_key = hmac_key
+        self.anchor_interval = anchor_interval
+
+    def _sign(self, seq: int, entry_hash: str, run_id: str, timestamp: float) -> str:
+        canonical = f"{seq}|{entry_hash}|{run_id}|{timestamp:.6f}".encode("utf-8")
+        return _hmac.new(self._hmac_key, canonical, _hashlib.sha256).hexdigest()
+
+    def write_anchor(
+        self,
+        seq: int,
+        entry_hash: str,
+        run_id: str = "default",
+        timestamp: float | None = None,
+    ) -> dict[str, _Any]:
+        ts = round(float(timestamp if timestamp is not None else _time.time()), 6)
+        record = {
+            "seq": int(seq),
+            "entry_hash": str(entry_hash),
+            "run_id": str(run_id),
+            "timestamp": ts,
+            "hmac": self._sign(int(seq), str(entry_hash), str(run_id), ts),
+        }
+        if self.anchor_path is None:
+            return {
+                "seq": int(seq),
+                "entry_hash": str(entry_hash),
+                "run_id": str(run_id),
+                "timestamp": ts,
+                "hmac": "",
+            }
+        self.anchor_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.anchor_path.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(record, separators=(",", ":")) + "\n")
+            fh.flush()
+            _os.fsync(fh.fileno())
+        return record
+
+    def maybe_anchor(
+        self,
+        seq: int,
+        entry_hash: str,
+        run_id: str = "default",
+        timestamp: float | None = None,
+    ) -> None:
+        if seq > 0 and seq % self.anchor_interval == 0:
+            self.write_anchor(
+                seq=seq, entry_hash=entry_hash, run_id=run_id, timestamp=timestamp
+            )
+
+    def verify_latest(
+        self, conn: _sqlite3.Connection, table_name: str = "journal"
+    ) -> dict[str, _Any]:
+        if self.anchor_path is None or not self.anchor_path.exists():
+            return {
+                "anchor_verified": True,
+                "last_anchored_seq": None,
+                "reason": "no_anchors_yet",
+            }
+
+        last_line = ""
+        with self.anchor_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    last_line = line.strip()
+
+        if not last_line:
+            return {
+                "anchor_verified": True,
+                "last_anchored_seq": None,
+                "reason": "empty_anchor_file",
+            }
+
+        try:
+            anchor = _json.loads(last_line)
+            expected_sig = self._sign(
+                int(anchor["seq"]),
+                str(anchor["entry_hash"]),
+                str(anchor["run_id"]),
+                float(anchor["timestamp"]),
+            )
+        except (KeyError, ValueError, TypeError, _json.JSONDecodeError):
+            return {
+                "anchor_verified": False,
+                "last_anchored_seq": None,
+                "reason": "anchor_malformed",
+            }
+
+        if not _hmac.compare_digest(expected_sig, str(anchor.get("hmac", ""))):
+            return {
+                "anchor_verified": False,
+                "last_anchored_seq": int(anchor["seq"]),
+                "reason": "anchor_hmac_invalid",
+            }
+
+        row = conn.execute(
+            f"SELECT entry_hash FROM {table_name} WHERE seq = ?", (int(anchor["seq"]),)
+        ).fetchone()
+        max_row = conn.execute(
+            f"SELECT COALESCE(MAX(seq), 0) FROM {table_name}"
+        ).fetchone()
+        max_seq = int(max_row[0]) if max_row else 0
+
+        if row is None or max_seq < int(anchor["seq"]):
+            return {
+                "anchor_verified": False,
+                "last_anchored_seq": int(anchor["seq"]),
+                "reason": "tail_truncation_detected",
+            }
+
+        if str(row[0]) != str(anchor["entry_hash"]):
+            return {
+                "anchor_verified": False,
+                "last_anchored_seq": int(anchor["seq"]),
+                "reason": "anchor_hash_mismatch",
+            }
+
+        return {
+            "anchor_verified": True,
+            "last_anchored_seq": int(anchor["seq"]),
+            "reason": "ok",
+        }

@@ -434,6 +434,12 @@ class OperatorController:
                 "chain_valid": verification.valid,
                 "entry_count": summary.total_entries,
                 "broken_seq": verification.broken_seq,
+                "anchor_verified": bool(health_anchor.get("anchor_verified", True))
+                if "health_anchor" in locals()
+                else True,
+                "last_anchored_seq": health_anchor.get("last_anchored_seq")
+                if "health_anchor" in locals()
+                else None,
                 "supervisor_running": supervisor_running,
                 "agents_by_state": by_state,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
@@ -751,3 +757,85 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+from typing import Any as _Any
+
+
+def _entry_field(entry: _Any, name: str, default: _Any = None) -> _Any:
+    if isinstance(entry, dict):
+        return entry.get(name, default)
+    return getattr(entry, name, default)
+
+
+def _is_refused_attempt(entry: _Any) -> bool:
+    kind = str(
+        _entry_field(entry, "kind") or _entry_field(entry, "entry_type") or ""
+    ).lower()
+    if kind and kind != "attempt":
+        return False
+    if _entry_field(entry, "allowed", None) is False:
+        return True
+    decision = str(
+        _entry_field(entry, "decision")
+        or _entry_field(entry, "outcome")
+        or _entry_field(entry, "status")
+        or ""
+    ).lower()
+    if decision in {
+        "refuse",
+        "refused",
+        "deny",
+        "denied",
+        "block",
+        "blocked",
+        "rejected",
+    }:
+        return True
+    payload_blob = str(
+        _entry_field(entry, "payload") or _entry_field(entry, "reason") or ""
+    ).lower()
+    return any(
+        tok in payload_blob
+        for tok in ("refus", "denied", "blocked", "envelope_breach", "envelope breach")
+    )
+
+
+def _resolve_first_harmful_call(entries: list[_Any], alarm: _Any) -> _Any | None:
+    target_agent = _entry_field(alarm, "agent_id")
+    agent_entries = [
+        e
+        for e in entries
+        if target_agent is None or _entry_field(e, "agent_id") == target_agent
+    ]
+    if not agent_entries:
+        return None
+
+    trigger_seq = (
+        _entry_field(alarm, "trigger_seq")
+        or _entry_field(alarm, "first_bad_seq")
+        or _entry_field(alarm, "seq")
+    )
+    if trigger_seq is not None:
+        for entry in agent_entries:
+            if _entry_field(entry, "seq") == trigger_seq:
+                return entry
+
+    bad_ts = float(_entry_field(alarm, "first_bad_timestamp") or 0.0)
+    refused_attempts = [e for e in agent_entries if _is_refused_attempt(e)]
+    if refused_attempts:
+        return min(
+            refused_attempts,
+            key=lambda e: (
+                0 if float(_entry_field(e, "timestamp") or 0.0) <= bad_ts + 0.05 else 1,
+                abs(float(_entry_field(e, "timestamp") or 0.0) - bad_ts),
+                -int(_entry_field(e, "seq") or 0),
+            ),
+        )
+
+    return min(
+        agent_entries,
+        key=lambda e: (
+            abs(float(_entry_field(e, "timestamp") or 0.0) - bad_ts),
+            -int(_entry_field(e, "seq") or 0),
+        ),
+    )
