@@ -1,3 +1,53 @@
+# Flight Recorder — Multi-Agent Kill Switch & Surgical Rollback
+
+**SEED Hackathon 2026 – The Age of Autonomy (Track: The Kill Switch)**
+
+Flight Recorder is a tamper-evident accountability journal, capability-token broker, graded containment supervisor, and Copy-on-Write surgical rollback engine for multi-agent AI systems. Instead of crashing an entire agent swarm when one worker misbehaves, Flight Recorder intercepts policy breaches in milliseconds, isolates only the compromised agent, tracks cross-agent causal blast radius, and rewinds tainted state cleanly.
+
+## Live Judge Quickstart (No Setup Required)
+
+- **Interactive Browser Console:** https://flight-recorder-worshub05.fly.dev/
+- **Remote MCP Server (Streamable HTTP, unauthenticated):** `https://flight-recorder-worshub05.fly.dev/mcp`
+- **Health & Cryptographic Verification Endpoint:** https://flight-recorder-worshub05.fly.dev/healthz
+- **OAuth Protected Resource Metadata (RFC 9728):** https://flight-recorder-worshub05.fly.dev/.well-known/oauth-protected-resource
+
+### Connect Any MCP Client (Claude Desktop / Cursor / MCP Inspector)
+
+```json
+{
+  "mcpServers": {
+    "flight-recorder": {
+      "url": "https://flight-recorder-worshub05.fly.dev/mcp"
+    }
+  }
+}
+```
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    A[Multi-Agent Workers] -->|Capability Token + Tool Call| B[7-Step Broker & Safety Envelopes]
+    B -->|Append-Only SHA-256 Chain| C[(SQLite WAL + CoW State)]
+    C -->|Every N Entries| D[External HMAC Anchors & Merkle Witness]
+    B -->|Anomaly / Breach| E[Live Supervisor Daemon]
+    E -->|read-only / hold / terminate| A
+    E -->|Causal Blast Radius| F[Surgical Rollback Engine]
+    F -->|Restore Clean Snapshot| C
+    G[Operator / Judge via MCP or GET /] <--> E
+    G <--> F
+```
+
+## Verified Scale & Hardening Highlights (Phases 12–17)
+
+- **Sustained 10,000-Call Multi-Agent Throughput:** ~7,500+ brokered calls/sec across 16 concurrent agents with `0` SQLite WAL lock retries (`BEGIN IMMEDIATE`), `< 2 ms` p50 latency, and `< 15 ms` full 10,000-entry SHA-256 + HMAC anchor verification (`results.md`).
+- **Exact Harmful-Call Attribution (`flightrec/operator_server.py`):** Pinpoints the exact refused `attempt` entry even in sub-50 ms execution bursts.
+- **External HMAC Chain Anchors & Merkle Witness (`flightrec/journal.py`, `flightrec/witness.py`):** `fsync`-backed external checkpoints detect silent SQLite tail truncation.
+- **Causal Blast-Radius Graph (`flightrec/provenance.py`):** Tracks cross-agent `kv_write -> kv_read -> outbox_emit` dependencies to isolate downstream tainted agents.
+- **HITL Approval Gates, Live Envelope Hot-Reload & `@guard_tool` Adapters (`flightrec/hitl.py`, `flightrec/adapters.py`):** Drop-in runtime protection for LangGraph, CrewAI, AutoGen, and OpenAI Agents SDK tools.
+
+---
+
 # flight_recorder
 
 ## Architecture Hardening & Enterprise Extensions (Phases 12–17)

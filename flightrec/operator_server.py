@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import threading
@@ -17,7 +18,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 from demo.workload import (
     ALL_SCENARIOS,
@@ -27,6 +28,7 @@ from demo.workload import (
     run_round_robin,
 )
 from flightrec.envelopes import default_demo_envelopes
+from flightrec.judge_ui import handle_judge_api, render_judge_console_html
 from flightrec.runtime import FlightRecorderSystem, create_flight_recorder
 from flightrec.security import SecurityPolicy, parse_or_mint_traceparent
 from flightrec.supervisor import VALID_CONTAINMENT_LEVELS, Supervisor
@@ -738,6 +740,26 @@ def create_operator_asgi_app(
                 resp_headers.append((b"traceparent", traceparent.encode("latin1")))
                 message = {**message, "headers": resp_headers}
             await send(message)
+
+        if path == "/" and scope.get("method", "GET") == "GET":
+            resp = HTMLResponse(render_judge_console_html())
+            await resp(scope, receive, send_with_trace)
+            return
+
+        if path.startswith("/api/judge/"):
+            chunks: list[bytes] = []
+            while True:
+                msg = await receive()
+                if msg.get("body"):
+                    chunks.append(msg["body"])
+                if not msg.get("more_body", False):
+                    break
+            raw_body = b"".join(chunks).decode("utf-8").strip()
+            payload = json.loads(raw_body) if raw_body else {}
+            status_code, data = handle_judge_api(controller, path, payload)
+            resp = JSONResponse(data, status_code=status_code)
+            await resp(scope, receive, send_with_trace)
+            return
 
         if path == "/.well-known/oauth-protected-resource":
             resp = JSONResponse(policy.protected_resource_metadata())
