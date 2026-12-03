@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+
 from flightrec.operator_server import _resolve_first_harmful_call
 
 

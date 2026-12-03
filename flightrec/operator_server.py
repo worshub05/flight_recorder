@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from typing import Any as _Any
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -434,12 +435,8 @@ class OperatorController:
                 "chain_valid": verification.valid,
                 "entry_count": summary.total_entries,
                 "broken_seq": verification.broken_seq,
-                "anchor_verified": bool(health_anchor.get("anchor_verified", True))
-                if "health_anchor" in locals()
-                else True,
-                "last_anchored_seq": health_anchor.get("last_anchored_seq")
-                if "health_anchor" in locals()
-                else None,
+                "anchor_verified": bool(getattr(verification, "anchor_verified", True)),
+                "last_anchored_seq": getattr(verification, "last_anchored_seq", None),
                 "supervisor_running": supervisor_running,
                 "agents_by_state": by_state,
                 "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
@@ -757,8 +754,6 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
-
-from typing import Any as _Any
 
 
 def _entry_field(entry: _Any, name: str, default: _Any = None) -> _Any:

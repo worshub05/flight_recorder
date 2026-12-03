@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+import hashlib as _hashlib
+import hmac as _hmac
 import json
+import json as _json
+import os as _os
 import sqlite3
+import sqlite3 as _sqlite3
 import threading
 import time
+import time as _time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from pathlib import Path as _Path
 from typing import Any
+from typing import Any as _Any
 
 GENESIS_HASH = "0" * 64
 
@@ -445,16 +453,6 @@ class Journal:
         )
 
 
-import hashlib as _hashlib
-import hmac as _hmac
-import json as _json
-import os as _os
-import sqlite3 as _sqlite3
-import time as _time
-from pathlib import Path as _Path
-from typing import Any as _Any
-
-
 class ChainAnchorLog:
     """Append-only HMAC-signed external checkpoints to detect SQLite tail truncation."""
 
@@ -470,7 +468,7 @@ class ChainAnchorLog:
         self.anchor_interval = anchor_interval
 
     def _sign(self, seq: int, entry_hash: str, run_id: str, timestamp: float) -> str:
-        canonical = f"{seq}|{entry_hash}|{run_id}|{timestamp:.6f}".encode("utf-8")
+        canonical = f"{seq}|{entry_hash}|{run_id}|{timestamp:.6f}".encode()
         return _hmac.new(self._hmac_key, canonical, _hashlib.sha256).hexdigest()
 
     def write_anchor(
