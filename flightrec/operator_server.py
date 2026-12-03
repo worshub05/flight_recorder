@@ -28,6 +28,7 @@ from demo.workload import (
 )
 from flightrec.envelopes import default_demo_envelopes
 from flightrec.runtime import FlightRecorderSystem, create_flight_recorder
+from flightrec.security import SecurityPolicy, parse_or_mint_traceparent
 from flightrec.supervisor import VALID_CONTAINMENT_LEVELS, Supervisor
 
 DEFAULT_AGENT_SCOPES: dict[str, list[str]] = {
@@ -714,7 +715,56 @@ def create_operator_asgi_app(
         return JSONResponse(controller.get_system_health())
 
     app.add_route("/healthz", healthz, methods=["GET"])
-    return app, controller
+    policy = SecurityPolicy.from_env()
+    inner_app = app
+
+    async def security_and_trace_app(
+        scope: dict[str, Any], receive: Any, send: Any
+    ) -> None:
+        if scope["type"] != "http":
+            await inner_app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        headers = {
+            k.decode("latin1").lower(): v.decode("latin1")
+            for k, v in scope.get("headers", [])
+        }
+        traceparent = parse_or_mint_traceparent(headers.get("traceparent"))
+
+        async def send_with_trace(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                resp_headers = list(message.get("headers", []))
+                resp_headers.append((b"traceparent", traceparent.encode("latin1")))
+                message = {**message, "headers": resp_headers}
+            await send(message)
+
+        if path == "/.well-known/oauth-protected-resource":
+            resp = JSONResponse(policy.protected_resource_metadata())
+            await resp(scope, receive, send_with_trace)
+            return
+
+        if not policy.is_origin_allowed(headers.get("origin")):
+            resp = JSONResponse({"error": "origin_not_allowed"}, status_code=403)
+            await resp(scope, receive, send_with_trace)
+            return
+
+        if path != "/healthz" and not policy.is_authorized(
+            headers.get("authorization")
+        ):
+            resp = JSONResponse(
+                {
+                    "error": "unauthorized",
+                    "resource_metadata": "/.well-known/oauth-protected-resource",
+                },
+                status_code=401,
+            )
+            await resp(scope, receive, send_with_trace)
+            return
+
+        await inner_app(scope, receive, send_with_trace)
+
+    return security_and_trace_app, controller
 
 
 def main(argv: list[str] | None = None) -> None:

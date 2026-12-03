@@ -24,3 +24,13 @@ Cross-process detection latency when an external Supervisor daemon tails the SQL
 | 500 ms | 252.57 ms | 247.29 / 256.25 ms | 2.0 /s |
 
 **Selected default (`100 ms`):** In-process broker pre-call guards catch synchronous violations in `< 1 ms`, while a `100 ms` cross-process daemon polling interval gives `~50 ms` average detection latency at only `10 wakeups/s` (half the SQLite read overhead of `50 ms` polling and 5x faster detection than `500 ms`).
+
+## Phase 12: 10,000-Call Multi-Agent Scale & Anchor Verification
+
+| Metric | Value |
+| :--- | :--- |
+| Total Brokered Calls | 10,000 (16 concurrent agents) |
+| Sustained Throughput | 6,057.2 calls/sec (1.651s total) |
+| Broker + WAL Latency (p50 / p95 / p99) | 1.776 ms / 4.449 ms / 10.903 ms |
+| SQLite WAL Lock Retries (`BEGIN IMMEDIATE`) | 0 |
+| End-to-End SHA-256 + HMAC Anchor Verify | `chain_valid=True`, `anchor_verified=True` (seq 10000) in 28.1 ms |
